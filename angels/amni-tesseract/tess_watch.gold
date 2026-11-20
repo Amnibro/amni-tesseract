@@ -1,0 +1,20 @@
+use os
+use tess_base
+use tess_axes
+use tess_net
+use tess_sign
+use tess_snap
+into tess_watch.amni
+
+# Checked Helium for this spec lives in tess_watch.amni. This is the shadow
+# command. It never blocks.
+
+`tess baseline --state DIR --root DIR [--host]` hashes the fixture classes under the root (kernel, boot, bin, config) and, with `--host`, the fixed host list. It signs the canonical text, stores the envelope with atex under `manual::tesseract::baseline`, and writes `inodes.txt` for the loader. The seed is `DIR/seed` and is not sent to atex.
+
+`tess check` recalls the envelope, verifies it, rescans, and prints drifts. `sig=bad` is a log line, not a deny. It also prints `check_ns`, `ns_per_file`, and `axis_eval_ns`.
+
+`tess audit --events FILE` reads lines of ten integers (role, known, lineage, shell, tier, writing, how, fails, conns, seq) and prints one audit line each, with `action=log` and `blocked=0`.
+
+`tess net` reads `/proc/net/tcp`, attributes sockets by inode, and logs anomalies from `tess_net`. It does not close them.
+
+Every command prints `mode=shadow` and `blocked=0`.

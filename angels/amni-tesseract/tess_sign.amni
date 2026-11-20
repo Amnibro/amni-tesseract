@@ -1,0 +1,80 @@
+import std;
+import crypto.hash;
+import crypto.c25519;
+import crypto.rand;
+namespace tess_sign;
+
+// Ed25519 over the canonical snapshot. The seed never goes into atex.
+// The envelope that atex stores is the public key, the signature, and the text.
+
+fn ts_pub(seed const byte[:]) byte[>..] { crypto::ed25519_public(seed) }
+
+fn ts_sign(seed const byte[:], msg const byte[:]) byte[>..] { crypto::ed25519_sign(seed, msg) }
+
+fn ts_verify(pub const byte[:], msg const byte[:], sig const byte[:]) bool {
+	crypto::ed25519_verify(pub, msg, sig)
+}
+
+fn ts_seal(seed const byte[:], msg const byte[:], out byte[>..]&) bool {
+	if seed.len < 32 { return false; }
+	let pub = crypto::ed25519_public(seed[..32]);
+	let sig = crypto::ed25519_sign(seed[..32], msg);
+	if pub.len != 32 || sig.len != 64 { return false; }
+	out.clear();
+	out.append("TESSENV1\n");
+	out.append("pub ");
+	hex_encode(out, pub[..]);
+	out.push('\n');
+	out.append("sig ");
+	hex_encode(out, sig[..]);
+	out.push('\n');
+	out.append(msg);
+	if out.len == 0 || out[out.len - 1] != '\n' { out.push('\n'); }
+	true
+}
+
+fn ts_line_is(line const byte[:], key const byte[:]) const byte[:] {
+	if line.len > key.len + 1 && starts_with(line, key) && line[key.len] == ' ' { line[key.len + 1..] } else { "" }
+}
+
+fn ts_open(env const byte[:], msg byte[>..]&, pub byte[>..]&, sig byte[>..]&) bool {
+	msg.clear();
+	pub.clear();
+	sig.clear();
+	var saw = false;
+	var body = false;
+	for line in split(env, '\n') {
+		if !body {
+			if line == "TESSENV1" {
+				saw = true;
+				continue;
+			}
+			if line == "TESS1" || starts_with(line, "H ") || starts_with(line, "R ") || starts_with(line, "F ") {
+				body = true;
+				msg.append(line);
+				msg.push('\n');
+				continue;
+			}
+			let p = ts_line_is(line, "pub");
+			if p.len > 0 {
+				if !hex_decode(p, pub) { return false; }
+				continue;
+			}
+			let s = ts_line_is(line, "sig");
+			if s.len > 0 {
+				if !hex_decode(s, sig) { return false; }
+				continue;
+			}
+			if line.len == 0 { continue; }
+			return false;
+		} else {
+			if line.len == 0 { continue; }
+			msg.append(line);
+			msg.push('\n');
+		}
+	}
+	if !saw || pub.len != 32 || sig.len != 64 || msg.len < 6 { return false; }
+	crypto::ed25519_verify(pub[..], msg[..], sig[..])
+}
+
+fn ts_new_seed() byte[>..] { crypto::random_bytes(32) }

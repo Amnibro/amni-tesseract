@@ -1,0 +1,75 @@
+import std;
+import os;
+import tess_axes;
+var FAILS = 0;
+fn expect(name const byte[:], ok bool) {
+	if ok { print("ok ", name); }
+	else {
+		print("FAIL ", name);
+		FAILS += 1;
+	}
+}
+fn ev(role int, known int, lineage int, shell int, tier int, writing int, how int, fails int, conns int, seq int) tess_axes::TEvent {
+	var e = tess_axes::TEvent {};
+	e.role = role;
+	e.known = known;
+	e.lineage = lineage;
+	e.shell = shell;
+	e.tier = tier;
+	e.writing = writing;
+	e.how = how;
+	e.fails = fails;
+	e.conns = conns;
+	e.seq = seq;
+	e
+}
+fn show(name const byte[:], e tess_axes::TEvent, who int, what int, howv int, whenv int) {
+	let a = tess_axes::ta_eval(e);
+	expect(name, a.who == who && a.what == what && a.howv == howv && a.whenv == whenv && a.action == tess_axes::TA_LOG);
+	print("audit ", name, " who=", tess_axes::ta_word(a.who), " what=", tess_axes::ta_word(a.what), " how=", tess_axes::ta_word(a.howv), " when=", tess_axes::ta_word(a.whenv), " violation=", a.violation, " action=log blocked=0");
+}
+fn main() {
+	let os = tess_axes::ROLE_OS;
+	let br = tess_axes::ROLE_BROWSER;
+	let un = tess_axes::ROLE_UNTRUSTED;
+	let tc = tess_axes::ROLE_TOOLCHAIN;
+	show("clean", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 0, 0, 0), 0, 0, 0, 0);
+	show("unknown", ev(tess_axes::ROLE_UNKNOWN, 0, 0, 0, tess_axes::TIER_PUBLIC, 0, 0, 0, 0, 0), 1, 0, 0, 0);
+	show("taint-shell", ev(tess_axes::ROLE_SHELL, 1, br, 1, tess_axes::TIER_PUBLIC, 0, 0, 0, 0, 0), 1, 0, 0, 0);
+	show("memfd", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_MEMFD, 0, 0, 0), 1, 0, 1, 0);
+	show("secret-browser", ev(br, 1, br, 0, tess_axes::TIER_SECRET, 0, 0, 0, 0, 0), 0, 1, 0, 0);
+	show("secret-os", ev(os, 1, os, 0, tess_axes::TIER_SECRET, 0, 0, 0, 0, 0), 0, 0, 0, 0);
+	show("persist-untrusted", ev(un, 1, un, 0, tess_axes::TIER_PERSIST, 1, 0, 0, 0, 0), 0, 1, 0, 0);
+	show("persist-toolchain", ev(tc, 1, tc, 0, tess_axes::TIER_PERSIST, 1, 0, 0, 0, 0), 0, 0, 0, 0);
+	show("tcb-write", ev(un, 1, un, 0, tess_axes::TIER_TCB, 1, 0, 0, 0, 0), 0, 1, 0, 0);
+	show("wx", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_WX, 0, 0, 0), 0, 0, 1, 0);
+	show("raw", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_RAW, 0, 0, 0), 0, 0, 1, 0);
+	show("ptrace-secret", ev(os, 1, os, 0, tess_axes::TIER_SECRET, 0, tess_axes::HOW_PTRACE, 0, 0, 0), 0, 0, 1, 0);
+	show("ptrace-public", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_PTRACE, 0, 0, 0), 0, 0, 0, 0);
+	show("iouring-user", ev(un, 1, un, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_IOURING, 0, 0, 0), 0, 0, 1, 0);
+	show("iouring-os", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, tess_axes::HOW_IOURING, 0, 0, 0), 0, 0, 0, 0);
+	show("fails-19", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 19, 0, 0), 0, 0, 0, 0);
+	show("fails-20", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 20, 0, 0), 0, 0, 0, 1);
+	show("conns-8", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 0, 8, 0), 0, 0, 0, 1);
+	show("seq-partial", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 0, 0, tess_axes::SEQ_DL | tess_axes::SEQ_EXEC), 0, 0, 0, 0);
+	show("seq-all", ev(os, 1, os, 0, tess_axes::TIER_PUBLIC, 0, 0, 0, 0, tess_axes::SEQ_ALL), 0, 0, 0, 1);
+	let bad = ev(0, 0, br, 1, tess_axes::TIER_SECRET, 0, tess_axes::HOW_MEMFD | tess_axes::HOW_RAW, 20, 8, tess_axes::SEQ_ALL);
+	let all = tess_axes::ta_eval(bad);
+	expect("all-axes", all.who == 1 && all.what == 1 && all.howv == 1 && all.whenv == 1 && all.violation == 1 && all.action == tess_axes::TA_LOG);
+	expect("action-shadow", tess_axes::ta_action(tess_axes::TA_SHADOW) == tess_axes::TA_LOG);
+	expect("action-other", tess_axes::ta_action(2) == tess_axes::TA_LOG && tess_axes::ta_action(99) == tess_axes::TA_LOG);
+	expect("tier-secret", tess_axes::ta_tier("/home/user/.ssh/id_ed25519") == tess_axes::TIER_SECRET);
+	expect("tier-persist", tess_axes::ta_tier("/home/user/.bashrc") == tess_axes::TIER_PERSIST);
+	var sink = 0;
+	let t0 = clock_ns();
+	for i in 10000 {
+		let a = tess_axes::ta_eval(bad);
+		sink += a.violation;
+	}
+	let dt = clock_ns() - t0;
+	print("axis_eval_ns ", dt / 10000);
+	print("axis_eval_sink ", sink);
+	expect("axis-ran", sink == 10000);
+	print("fails ", FAILS);
+	if FAILS != 0 { exit(1); }
+}

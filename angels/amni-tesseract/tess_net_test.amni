@@ -1,0 +1,36 @@
+import std;
+import tess_net;
+var FAILS = 0;
+fn expect(name const byte[:], ok bool) {
+	if ok { print("ok ", name); }
+	else {
+		print("FAIL ", name);
+		FAILS += 1;
+	}
+}
+fn show(name const byte[:], tmp int, raw int, port int, local int, burst int, want int) {
+	let f = tess_net::tn_flag(tmp, raw, port, local, burst);
+	expect(name, f == want);
+	var words byte[>..];
+	tess_net::tn_names(f, words);
+	print("net ", name, " flags=", f, " ", words, " violation=", if f != 0 { 1 } else { 0 }, " action=log blocked=0");
+}
+fn main() {
+	show("https", 0, 0, 443, 0, 1, 0);
+	show("dns", 0, 0, 53, 0, 1, 0);
+	show("ssh", 0, 0, 22, 0, 1, 0);
+	show("odd-port", 0, 0, 4444, 0, 1, tess_net::TN_PORT);
+	show("ephemeral", 0, 0, 53232, 0, 1, 0);
+	show("loop-high", 0, 0, 4444, 1, 1, 0);
+	show("tmp-loop", 1, 0, 4444, 1, 1, tess_net::TN_TMP);
+	show("tmp-path", tess_net::tn_tmp_path("/tmp/tess-plant"), 0, 80, 0, 1, tess_net::TN_TMP);
+	show("memfd", tess_net::tn_tmp_path("memfd:x"), 0, 443, 0, 1, tess_net::TN_TMP);
+	show("raw", 0, 1, 443, 0, 1, tess_net::TN_RAW);
+	show("burst", 0, 0, 443, 0, 8, tess_net::TN_BURST);
+	show("burst-7", 0, 0, 443, 0, 7, 0);
+	show("usr-bin", tess_net::tn_tmp_path("/usr/bin/python3"), 0, 443, 0, 1, 0);
+	expect("not-tmp-usr", tess_net::tn_tmp_path("/usr/bin/python3") == 0);
+	expect("tmp-devshm", tess_net::tn_tmp_path("/dev/shm/x") == 1);
+	print("fails ", FAILS);
+	if FAILS != 0 { exit(1); }
+}

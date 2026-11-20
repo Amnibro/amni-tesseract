@@ -1,0 +1,82 @@
+import std;
+import tess_base;
+var FAILS = 0;
+fn expect(name const byte[:], ok bool) {
+	if ok { print("ok ", name); }
+	else {
+		print("FAIL ", name);
+		FAILS += 1;
+	}
+}
+fn put(r tess_base::TBRec&, path const byte[:], cls int, hx byte) {
+	r = tess_base::TBRec {};
+	r.cls = cls;
+	r.major = 1;
+	r.minor = 2;
+	r.ino = 10;
+	r.mode = 420;
+	r.size = 4;
+	for i in 32 { r.hash[i] = hx; }
+	tess_base::tb_put_path(r, path);
+}
+fn main() {
+	expect("classify-kernel", tess_base::tb_classify("/proc/version") == tess_base::TB_KERNEL);
+	expect("classify-vmlinuz", tess_base::tb_classify("/boot/vmlinuz") == tess_base::TB_KERNEL);
+	expect("classify-boot", tess_base::tb_classify("/fix/boot/grub.cfg") == tess_base::TB_BOOT);
+	expect("classify-bin", tess_base::tb_classify("/usr/bin/python3") == tess_base::TB_BIN);
+	expect("classify-config", tess_base::tb_classify("/etc/os-release") == tess_base::TB_CONFIG);
+	expect("classify-fixture-bin", tess_base::tb_classify("/tmp/fix/bin/tool") == tess_base::TB_BIN);
+	var recs tess_base::TBRec[>..];
+	recs.reserve(8);
+	var a = tess_base::TBRec {};
+	var b = tess_base::TBRec {};
+	var c = tess_base::TBRec {};
+	put(a, "/fix/bin/tool", tess_base::TB_BIN, 1);
+	put(b, "/fix/config/app.conf", tess_base::TB_CONFIG, 2);
+	put(c, "/fix/kernel/vmlinuz", tess_base::TB_KERNEL, 3);
+	recs.push(b);
+	recs.push(c);
+	recs.push(a);
+	var canon byte[>..];
+	var empty const byte[:][>..];
+	tess_base::tb_canon(recs[..], empty, 0, canon);
+	expect("canon-header", starts_with(canon[..], "TESS1\n"));
+	let kpos = find(canon[..], "/fix/kernel/vmlinuz");
+	let bpos = find(canon[..], "/fix/bin/tool");
+	let cpos = find(canon[..], "/fix/config/app.conf");
+	expect("canon-sorted", bpos >= 0 && bpos < cpos && cpos < kpos);
+	var back tess_base::TBRec[>..];
+	var roots byte[>..];
+	var host = 0;
+	expect("parse", tess_base::tb_parse(canon[..], back, roots, host));
+	expect("parse-count", back.len == 3);
+	expect("parse-host", host == 0);
+	var drifts tess_base::TBDrift[>..];
+	let same = tess_base::tb_diff(recs[..], back[..], drifts);
+	expect("diff-clean", same == 0);
+	var tool_at = -1;
+	for i in back.len {
+		if back[i].path[..back[i].plen] == "/fix/bin/tool" { tool_at = i; }
+	}
+	expect("found-tool", tool_at >= 0);
+	let saved = back[tool_at].hash[0];
+	back[tool_at].hash[0] = 9;
+	let n = tess_base::tb_diff(recs[..], back[..], drifts);
+	expect("diff-mod-count", n == 1);
+	expect("diff-mod-kind", drifts.len == 1 && drifts[0].kind == tess_base::TB_MOD);
+	expect("diff-mod-path", drifts[0].path[..drifts[0].plen] == "/fix/bin/tool");
+	var extra = tess_base::TBRec {};
+	put(extra, "/fix/boot/new.cfg", tess_base::TB_BOOT, 4);
+	back[tool_at].hash[0] = saved;
+	back.push(extra);
+	let n2 = tess_base::tb_diff(recs[..], back[..], drifts);
+	expect("diff-add", n2 == 1 && drifts[0].kind == tess_base::TB_ADD);
+	back.pop();
+	let kept = back[0];
+	back.clear();
+	back.push(kept);
+	let n3 = tess_base::tb_diff(recs[..], back[..], drifts);
+	expect("diff-del", n3 == 2);
+	print("fails ", FAILS);
+	if FAILS != 0 { exit(1); }
+}

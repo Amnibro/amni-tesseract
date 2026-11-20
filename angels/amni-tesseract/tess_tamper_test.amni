@@ -1,0 +1,100 @@
+import std;
+import os;
+import tess_base;
+import tess_sign;
+import tess_snap;
+var FAILS = 0;
+fn expect(name const byte[:], ok bool) {
+	if ok { print("ok ", name); }
+	else {
+		print("FAIL ", name);
+		FAILS += 1;
+	}
+}
+fn wipe(root const byte[:]) {
+	let files = [
+		"/kernel/vmlinuz",
+		"/boot/grub.cfg",
+		"/bin/tool",
+		"/config/app.conf",
+		"/bin/extra",
+	];
+	for f in files { delete_file(str(root, f)[..]); }
+	delete_dir(str(root, "/kernel")[..]);
+	delete_dir(str(root, "/boot")[..]);
+	delete_dir(str(root, "/bin")[..]);
+	delete_dir(str(root, "/config")[..]);
+	delete_dir(root);
+}
+fn main() {
+	let root = "/tmp/tess-phase1-fixture";
+	let state = "/tmp/tess-phase1-state";
+	wipe(root);
+	run_command(str("rm -rf ", state)[..]);
+	make_dir(root);
+	make_dir(str(root, "/kernel")[..]);
+	make_dir(str(root, "/boot")[..]);
+	make_dir(str(root, "/bin")[..]);
+	make_dir(str(root, "/config")[..]);
+	make_dir(state);
+	make_dir(str(state, "/atex")[..]);
+	expect("write-kernel", write_file(str(root, "/kernel/vmlinuz")[..], "kernel-bytes-v1"));
+	expect("write-boot", write_file(str(root, "/boot/grub.cfg")[..], "set timeout=1\n"));
+	expect("write-bin", write_file(str(root, "/bin/tool")[..], "#!/bin/sh\necho ok\n"));
+	expect("write-cfg", write_file(str(root, "/config/app.conf")[..], "name=phase1\n"));
+	var recs tess_base::TBRec[>..];
+	recs.reserve(16);
+	let n = tess_snap::ts_root(root, recs);
+	expect("collected", n == 4 && recs.len == 4);
+	var canon byte[>..];
+	var roots const byte[:][1] = [root];
+	tess_base::tb_canon(recs[..], roots[..], 0, canon);
+	var seed byte[>..];
+	expect("seed", tess_snap::ts_ensure_seed(str(state, "/seed")[..], seed));
+	var env byte[>..];
+	expect("seal", tess_sign::ts_seal(seed[..], canon[..], env));
+	var echoed byte[>..];
+	expect("atex-put", tess_snap::ts_atex_put(str(state, "/atex")[..], state, env[..], echoed));
+	expect("atex-echo", echoed[..] == env[..]);
+	var loaded byte[>..];
+	expect("atex-get", tess_snap::ts_atex_get(str(state, "/atex")[..], state, loaded));
+	var msg byte[>..];
+	var pub byte[>..];
+	var sig byte[>..];
+	expect("verify", tess_sign::ts_open(loaded[..], msg, pub, sig));
+	var old tess_base::TBRec[>..];
+	var rootbuf byte[>..];
+	var host = 0;
+	expect("parse", tess_base::tb_parse(msg[..], old, rootbuf, host));
+	expect("write-tamper", write_file(str(root, "/bin/tool")[..], "#!/bin/sh\necho tampered\n"));
+	var neu tess_base::TBRec[>..];
+	neu.reserve(16);
+	tess_snap::ts_root(root, neu);
+	var drifts tess_base::TBDrift[>..];
+	let t0 = clock_ns();
+	let nd = tess_base::tb_diff(old[..], neu[..], drifts);
+	let dt = clock_ns() - t0;
+	print("tamper_check_ns ", dt);
+	expect("tamper-one", nd == 1 && drifts.len == 1);
+	expect("tamper-kind", drifts[0].kind == tess_base::TB_MOD);
+	expect("tamper-path", ends_with(drifts[0].path[..drifts[0].plen], "/bin/tool"));
+	print("drift modified ", drifts[0].path[..drifts[0].plen], " action=log blocked=0");
+	expect("restore", write_file(str(root, "/bin/tool")[..], "#!/bin/sh\necho ok\n"));
+	neu.clear();
+	tess_snap::ts_root(root, neu);
+	let clean = tess_base::tb_diff(old[..], neu[..], drifts);
+	expect("restored-clean", clean == 0);
+	expect("write-extra", write_file(str(root, "/bin/extra")[..], "new\n"));
+	neu.clear();
+	tess_snap::ts_root(root, neu);
+	let added = tess_base::tb_diff(old[..], neu[..], drifts);
+	expect("added", added == 1 && drifts[0].kind == tess_base::TB_ADD);
+	loaded[80] = loaded[80] ^ 7;
+	var msg2 byte[>..];
+	var pub2 byte[>..];
+	var sig2 byte[>..];
+	expect("bad-sig", !tess_sign::ts_open(loaded[..], msg2, pub2, sig2));
+	print("fails ", FAILS);
+	print("blocked 0");
+	if FAILS != 0 { exit(1); }
+}

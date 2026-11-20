@@ -1,0 +1,8 @@
+use crypto.hash
+use crypto.c25519
+use crypto.rand
+into tess_sign.amni
+
+# Checked Helium for this spec lives in tess_sign.amni.
+
+This file is a module with no main (namespace tess_sign). It signs and checks the canonical snapshot. The seed is 32 bytes and is not stored by this module. `ts_seal(seed, msg, out) bool` writes an envelope: a `TESSENV1` line, a `pub` line of 64 lowercase hex chars, a `sig` line of 128 lowercase hex chars, then the message. The signature is Ed25519 over the message only. `ts_open` rebuilds the message, requires a 32-byte public key and a 64-byte signature, and returns the result of `crypto::ed25519_verify`. A bad hex line or a failed verify returns false. `ts_new_seed` is 32 bytes from `crypto::random_bytes`.

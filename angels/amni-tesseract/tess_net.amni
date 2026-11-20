@@ -1,0 +1,57 @@
+import std;
+namespace tess_net;
+
+// Per-process connection rules. A non-zero flag is an anomaly to log.
+// Nothing here closes a socket or returns an error to the kernel.
+
+let TN_RAW = 1;
+let TN_TMP = 2;
+let TN_PORT = 4;
+let TN_BURST = 8;
+let TN_BURST_AT = 8;
+
+fn tn_allow_port(p int) bool {
+	p == 22 || p == 53 || p == 80 || p == 123 || p == 443 || p == 853
+}
+
+fn tn_flag(tmp_exe int, raw int, port int, loopback int, burst int) int {
+	var f = 0;
+	if raw != 0 { f = f | TN_RAW; }
+	if tmp_exe != 0 && port != 0 { f = f | TN_TMP; }
+	// Ports at or above 32768 are treated as ephemeral peers (the far side of
+	// a service this host accepted), not as a service this process dialed.
+	if loopback == 0 && port > 0 && port < 32768 && !tn_allow_port(port) { f = f | TN_PORT; }
+	if burst >= TN_BURST_AT { f = f | TN_BURST; }
+	f
+}
+
+fn tn_names(f int, out byte[>..]&) {
+	out.clear();
+	if f == 0 {
+		out.append("none");
+		return;
+	}
+	var n = 0;
+	if (f & TN_RAW) != 0 {
+		out.append("raw");
+		n += 1;
+	}
+	if (f & TN_TMP) != 0 {
+		if n > 0 { out.push(','); }
+		out.append("tmp-exe");
+		n += 1;
+	}
+	if (f & TN_PORT) != 0 {
+		if n > 0 { out.push(','); }
+		out.append("unusual-port");
+		n += 1;
+	}
+	if (f & TN_BURST) != 0 {
+		if n > 0 { out.push(','); }
+		out.append("burst");
+	}
+}
+
+fn tn_tmp_path(path const byte[:]) int {
+	if starts_with(path, "/tmp/") || starts_with(path, "/dev/shm/") || starts_with(path, "/var/tmp/") || starts_with(path, "memfd:") { 1 } else { 0 }
+}

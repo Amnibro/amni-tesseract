@@ -1,0 +1,118 @@
+import std;
+namespace tess_axes;
+
+// Four-axis audit. Phase 1 has one action: log. There is no block, freeze,
+// or tarpit result anywhere in this module.
+
+let TA_PASS = 0;
+let TA_BAD = 1;
+let TA_LOG = 0;
+let TA_SHADOW = 1;
+
+let ROLE_UNKNOWN = 0;
+let ROLE_OS = 1;
+let ROLE_TOOLCHAIN = 2;
+let ROLE_BROWSER = 3;
+let ROLE_MAIL = 4;
+let ROLE_SHELL = 5;
+let ROLE_UNTRUSTED = 6;
+
+let TIER_PUBLIC = 0;
+let TIER_USER = 1;
+let TIER_SECRET = 2;
+let TIER_PERSIST = 3;
+let TIER_TCB = 4;
+
+let HOW_MEMFD = 1;
+let HOW_WX = 2;
+let HOW_USERNS = 4;
+let HOW_PTRACE = 8;
+let HOW_RAW = 16;
+let HOW_IOURING = 32;
+
+let SEQ_DL = 1;
+let SEQ_CHMOD = 2;
+let SEQ_EXEC = 4;
+let SEQ_SECRET = 8;
+let SEQ_CONN = 16;
+let SEQ_ALL = 31;
+
+let TA_FAIL_AT = 20;
+let TA_CONN_AT = 8;
+
+struct TEvent {
+	role int = 0,
+	known int = 0,
+	lineage int = 0,
+	shell int = 0,
+	tier int = 0,
+	writing int = 0,
+	how int = 0,
+	fails int = 0,
+	conns int = 0,
+	seq int = 0,
+}
+
+struct TAudit {
+	who int = 0,
+	what int = 0,
+	howv int = 0,
+	whenv int = 0,
+	violation int = 0,
+	action int = 0,
+}
+
+fn ta_action(mode int) int { TA_LOG }
+
+fn ta_who(e TEvent) int {
+	let tainted = (e.lineage == ROLE_BROWSER || e.lineage == ROLE_MAIL) && e.shell == 1;
+	let mem = (e.how & HOW_MEMFD) != 0;
+	if e.known == 0 || tainted || mem { TA_BAD } else { TA_PASS }
+}
+
+fn ta_what(e TEvent) int {
+	let untrusted = e.role == ROLE_UNKNOWN || e.role == ROLE_UNTRUSTED || e.role == ROLE_BROWSER || e.role == ROLE_MAIL;
+	if e.writing == 0 && e.tier >= TIER_SECRET && untrusted { return TA_BAD; }
+	if e.writing == 0 && e.tier >= TIER_TCB && e.role != ROLE_OS { return TA_BAD; }
+	if e.writing == 1 && e.tier >= TIER_TCB && e.role != ROLE_OS { return TA_BAD; }
+	if e.writing == 1 && e.tier >= TIER_PERSIST && e.role != ROLE_OS && e.role != ROLE_TOOLCHAIN { return TA_BAD; }
+	TA_PASS
+}
+
+fn ta_how(e TEvent) int {
+	if (e.how & (HOW_MEMFD | HOW_WX | HOW_USERNS | HOW_RAW)) != 0 { return TA_BAD; }
+	if (e.how & HOW_PTRACE) != 0 && e.tier >= TIER_SECRET { return TA_BAD; }
+	if (e.how & HOW_IOURING) != 0 && e.role != ROLE_OS { return TA_BAD; }
+	TA_PASS
+}
+
+fn ta_when(e TEvent) int {
+	if e.fails >= TA_FAIL_AT || e.conns >= TA_CONN_AT { return TA_BAD; }
+	if (e.seq & SEQ_ALL) == SEQ_ALL { return TA_BAD; }
+	TA_PASS
+}
+
+fn ta_eval(e TEvent) TAudit {
+	var a = TAudit {};
+	a.who = ta_who(e);
+	a.what = ta_what(e);
+	a.howv = ta_how(e);
+	a.whenv = ta_when(e);
+	a.violation = if a.who == TA_BAD || a.what == TA_BAD || a.howv == TA_BAD || a.whenv == TA_BAD { 1 } else { 0 };
+	a.action = ta_action(TA_SHADOW);
+	a
+}
+
+fn ta_word(v int) const byte[:] { if v == TA_BAD { "violation" } else { "pass" } }
+
+fn ta_tier(path const byte[:]) int {
+	if ends_with(path, "/.ssh") || contains_path(path, ".ssh") || contains_path(path, ".gnupg") || ends_with(path, ".env") { return TIER_SECRET; }
+	if contains_path(path, "autostart") || ends_with(path, "/.bashrc") || ends_with(path, "/.profile") || ends_with(path, "ld.so.preload") { return TIER_PERSIST; }
+	if contains_path(path, "amni-tesseract") && contains_path(path, "seed") { return TIER_TCB; }
+	if starts_with(path, "/etc/") || starts_with(path, "/boot/") || starts_with(path, "/usr/lib/") { return TIER_USER; }
+	TIER_PUBLIC
+}
+
+fn contains_path(path const byte[:], part const byte[:]) bool {
+	find(path, part) >= 0
+}

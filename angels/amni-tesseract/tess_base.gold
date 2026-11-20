@@ -1,0 +1,15 @@
+use std
+into tess_base.amni
+
+# Checked Helium for this spec lives in tess_base.amni. gold build was not
+# run: it needs a signed-in Claude Code CLI, which this tree does not assume.
+
+This file is a module with no main (namespace tess_base). It is the pure snapshot model for amni-tesseract phase 1. Every module-level name starts with `tb_` or `TB_`. Nothing is printed or read. A class is an int: `TB_KERNEL` is 1, `TB_BOOT` is 2, `TB_BIN` is 3, `TB_CONFIG` is 4. A drift kind is an int: `TB_MOD` is 1, `TB_ADD` is 2, `TB_DEL` is 3. `TB_PATH` is 320, the most bytes of a path that fit in a record.
+
+`struct TBRec` holds cls, major, minor, ino, mode, size, a 32-byte SHA-256, a path buffer of `TB_PATH` bytes, and plen. `struct TBDrift` holds kind, the same path buffer, and plen.
+
+`tb_cls_name(c int) const byte[:]` is "kernel", "boot", "bin", "config", or "unknown". `tb_cls_of` is the reverse, and 0 for anything else.
+
+`tb_classify(path const byte[:]) int` is the class of a path. `/proc/version`, a basename of `vmlinuz` or `vmlinux`, or a basename that starts with `vmlinuz` or `initramfs`, or a path component `kernel`, is `TB_KERNEL`. Otherwise a component `boot` is `TB_BOOT`, a component `bin` or `sbin` is `TB_BIN`, and a component `etc` or `config` is `TB_CONFIG`. Otherwise 0. Kernel wins over boot, so `/boot/vmlinuz` is kernel.
+
+`tb_put_path` copies a path into a record and returns false when it does not fit. `tb_canon(recs, roots, host, out)` sorts records by path and writes the canonical text: a `TESS1` line, an `H` line with the host flag, one `R` line per root, then one `F` line per record with class, device major, device minor, inode, mode, size, lowercase hex SHA-256, and the path. `tb_parse` reads that text back. It returns false if a file line is malformed. `tb_diff` sorts both sides and reports removed, added, and modified paths. A record is modified when size, inode, mode, device, or hash differs. The result is the number of drifts.

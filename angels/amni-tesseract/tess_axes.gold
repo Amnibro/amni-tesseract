@@ -1,0 +1,12 @@
+use std
+into tess_axes.amni
+
+# Checked Helium for this spec lives in tess_axes.amni.
+
+This file is a module with no main (namespace tess_axes). It is the four-axis audit. Every module-level name starts with `ta_` or `TA_` or `ROLE_` or `TIER_` or `HOW_` or `SEQ_`. Nothing is printed. The only action is `TA_LOG` (0). `ta_action(mode int) int` returns `TA_LOG` for every mode, including modes other than `TA_SHADOW`.
+
+`struct TEvent` holds role, known, lineage, shell, tier, writing, how, fails, conns, and seq. `struct TAudit` holds who, what, howv, whenv, violation, and action.
+
+Roles are `ROLE_UNKNOWN` 0, `ROLE_OS` 1, `ROLE_TOOLCHAIN` 2, `ROLE_BROWSER` 3, `ROLE_MAIL` 4, `ROLE_SHELL` 5, `ROLE_UNTRUSTED` 6. Tiers are `TIER_PUBLIC` 0 through `TIER_TCB` 4. How-bits are `HOW_MEMFD` 1, `HOW_WX` 2, `HOW_USERNS` 4, `HOW_PTRACE` 8, `HOW_RAW` 16, `HOW_IOURING` 32. Sequence bits are download, chmod, exec, secret, connect, and `SEQ_ALL` is all five. `TA_FAIL_AT` is 20 and `TA_CONN_AT` is 8.
+
+`ta_who` is a violation when the subject is not known, or the how-bits include memfd, or the lineage is browser or mail and shell is set. `ta_what` is a violation when an unknown, untrusted, browser, or mail role reads a secret or higher tier, when a non-OS role reads or writes the TCB, or when a role other than OS or toolchain writes persistence or higher. `ta_how` is a violation for memfd, writable-exec, user namespace, or raw socket; for ptrace of a secret or higher; and for io_uring from a non-OS role. `ta_when` is a violation at 20 failures, 8 connections, or the full sequence. `ta_eval` sets each axis, sets violation when any axis fails, and sets action from `ta_action`. `ta_word` is "violation" or "pass". `ta_tier` classifies a path: `.ssh`, `.gnupg`, and `.env` are secret; autostart, `.bashrc`, `.profile`, and `ld.so.preload` are persistence.

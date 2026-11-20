@@ -1,0 +1,307 @@
+import std;
+import os;
+import tess_base;
+import tess_axes;
+import tess_net;
+import tess_sign;
+import tess_snap;
+
+fn usage() {
+	print("tess baseline --state DIR --root DIR [--host]");
+	print("tess check --state DIR --root DIR [--host]");
+	print("tess audit --events FILE");
+	print("tess net");
+	print("tess latency");
+	print("mode=shadow action=log blocked=0");
+}
+
+fn opt(av byte[:][:], name const byte[:]) const byte[:] {
+	for i in av.len {
+		if av[i] == name && i + 1 < av.len { return av[i + 1]; }
+	}
+	""
+}
+
+fn flag(av byte[:][:], name const byte[:]) bool {
+	for a in av {
+		if a == name { return true; }
+	}
+	false
+}
+
+fn need_dir(path const byte[:]) bool {
+	if path.len == 0 { return false; }
+	if is_dir(path) { return true; }
+	make_dir(path)
+}
+
+fn collect(root const byte[:], host int, recs tess_base::TBRec[>..]&) int {
+	var n = 0;
+	if host == 1 { n += tess_snap::ts_host(recs); }
+	if root.len > 0 { n += tess_snap::ts_root(root, recs); }
+	n
+}
+
+fn banner() {
+	print("mode=shadow action=log blocked=0");
+}
+
+fn do_baseline(state const byte[:], root const byte[:], host int) int {
+	if !need_dir(state) { print("baseline state-unusable"); return 2; }
+	let atex = str(state, "/atex");
+	if !need_dir(atex[..]) { print("baseline atex-unusable"); return 2; }
+	var recs tess_base::TBRec[>..];
+	recs.reserve(tess_snap::TS_CAP);
+	let n = collect(root, host, recs);
+	var canon byte[>..];
+	canon.reserve(n * 400 + 64);
+	if root.len > 0 {
+		var roots const byte[:][1] = [root];
+		tess_base::tb_canon(recs[..], roots[..], host, canon);
+	} else {
+		var empty const byte[:][>..];
+		tess_base::tb_canon(recs[..], empty, host, canon);
+	}
+	var seed byte[>..];
+	if !tess_snap::ts_ensure_seed(str(state, "/seed")[..], seed) {
+		print("baseline seed-failed");
+		return 2;
+	}
+	var env byte[>..];
+	env.reserve(canon.len + 256);
+	if !tess_sign::ts_seal(seed[..], canon[..], env) {
+		print("baseline seal-failed");
+		return 2;
+	}
+	var echoed byte[>..];
+	echoed.reserve(env.len + 64);
+	if !tess_snap::ts_atex_put(atex[..], state, env[..], echoed) {
+		print("baseline atex-failed");
+		return 2;
+	}
+	if echoed[..] != env[..] {
+		print("baseline atex-mismatch");
+		return 2;
+	}
+	if !write_file(str(state, "/baseline.env")[..], env[..]) {
+		print("baseline cache-failed");
+		return 2;
+	}
+	if !tess_snap::ts_write_inodes(str(state, "/inodes.txt")[..], recs[..]) {
+		print("baseline inodes-failed");
+		return 2;
+	}
+	var msg byte[>..];
+	var pub byte[>..];
+	var sig byte[>..];
+	if !tess_sign::ts_open(env[..], msg, pub, sig) {
+		print("baseline verify-failed");
+		return 2;
+	}
+	var pubhex byte[>..];
+	hex_encode(pubhex, pub[..]);
+	banner();
+	print("baseline files ", n);
+	print("baseline key manual::tesseract::baseline");
+	print("baseline pub ", pubhex);
+	print("baseline bytes ", env.len);
+	print("blocked 0");
+	0
+}
+
+fn do_check(state const byte[:], root const byte[:], host int) int {
+	let atex = str(state, "/atex");
+	var env byte[>..];
+	env.reserve(1 << 20);
+	let t_load0 = clock_ns();
+	if !tess_snap::ts_atex_get(atex[..], state, env) {
+		print("check atex-failed");
+		return 2;
+	}
+	var msg byte[>..];
+	var pub byte[>..];
+	var sig byte[>..];
+	let ok = tess_sign::ts_open(env[..], msg, pub, sig);
+	banner();
+	if !ok {
+		print("sig=bad");
+		print("blocked 0");
+		return 0;
+	}
+	print("sig=ok");
+	var old tess_base::TBRec[>..];
+	old.reserve(tess_snap::TS_CAP);
+	var roots byte[>..];
+	var host_b = 0;
+	if !tess_base::tb_parse(msg[..], old, roots, host_b) {
+		print("check parse-failed");
+		return 2;
+	}
+	var neu tess_base::TBRec[>..];
+	neu.reserve(tess_snap::TS_CAP);
+	let t0 = clock_ns();
+	var n = 0;
+	if host_b == 1 || host == 1 { n += tess_snap::ts_host(neu); }
+	if roots.len > 0 {
+		for r in split(roots[..], '\n') {
+			if r.len > 0 { n += tess_snap::ts_root(r, neu); }
+		}
+	} else if root.len > 0 {
+		n += tess_snap::ts_root(root, neu);
+	}
+	var drifts tess_base::TBDrift[>..];
+	let nd = tess_base::tb_diff(old[..], neu[..], drifts);
+	let t1 = clock_ns();
+	let dt = t1 - t0;
+	print("check files ", neu.len);
+	print("drift ", nd);
+	for i in drifts.len {
+		print(tess_base::tb_kind_name(drifts[i].kind), " ", drifts[i].path[..drifts[i].plen]);
+	}
+	let per = if neu.len > 0 { dt / neu.len } else { dt };
+	print("check_ns ", dt);
+	print("ns_per_file ", per);
+	print("load_ns ", t0 - t_load0);
+	var bad = tess_axes::TEvent {};
+	bad.known = 0;
+	bad.role = tess_axes::ROLE_UNKNOWN;
+	bad.tier = tess_axes::TIER_SECRET;
+	bad.how = tess_axes::HOW_MEMFD;
+	bad.fails = 20;
+	var sink = 0;
+	let a0 = clock_ns();
+	for i in 10000 {
+		let a = tess_axes::ta_eval(bad);
+		sink += a.violation + a.action;
+	}
+	let a1 = clock_ns();
+	print("axis_eval_ns ", (a1 - a0) / 10000);
+	print("axis_eval_sink ", sink);
+	print("blocked 0");
+	0
+}
+
+fn do_audit(path const byte[:]) int {
+	var text byte[>..];
+	if !read_file(path, text) {
+		print("audit read-failed");
+		return 2;
+	}
+	banner();
+	var lines = 0;
+	var bad = 0;
+	for line in split(text[..], '\n') {
+		if line.len == 0 || starts_with(line, "#") { continue; }
+		let w = split(line, ' ');
+		if w.len < 10 { continue; }
+		let role, ok1 = parse_int(w[0]);
+		let known, ok2 = parse_int(w[1]);
+		let lineage, ok3 = parse_int(w[2]);
+		let shell, ok4 = parse_int(w[3]);
+		let tier, ok5 = parse_int(w[4]);
+		let writing, ok6 = parse_int(w[5]);
+		let how, ok7 = parse_int(w[6]);
+		let fails, ok8 = parse_int(w[7]);
+		let conns, ok9 = parse_int(w[8]);
+		let seq, ok10 = parse_int(w[9]);
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 || !ok9 || !ok10 { continue; }
+		var e = tess_axes::TEvent {};
+		e.role = role;
+		e.known = known;
+		e.lineage = lineage;
+		e.shell = shell;
+		e.tier = tier;
+		e.writing = writing;
+		e.how = how;
+		e.fails = fails;
+		e.conns = conns;
+		e.seq = seq;
+		let a = tess_axes::ta_eval(e);
+		print("audit who=", tess_axes::ta_word(a.who), " what=", tess_axes::ta_word(a.what), " how=", tess_axes::ta_word(a.howv), " when=", tess_axes::ta_word(a.whenv), " violation=", a.violation, " action=log blocked=0");
+		lines += 1;
+		bad += a.violation;
+	}
+	print("audit events ", lines);
+	print("audit violations ", bad);
+	print("blocked 0");
+	0
+}
+
+fn burst_of(socks tess_snap::TSSock[:], i int) int {
+	if socks[i].elen == 0 { return 1; }
+	var n = 0;
+	for j in socks.len {
+		if socks[j].elen == socks[i].elen {
+			var same = true;
+			for k in socks[i].elen {
+				if socks[j].exe[k] != socks[i].exe[k] { same = false; }
+			}
+			if same { n += 1; }
+		}
+	}
+	n
+}
+
+fn do_net() int {
+	var socks tess_snap::TSSock[>..];
+	let n = tess_snap::ts_proc_socks(socks);
+	banner();
+	var flagged = 0;
+	for i in socks.len {
+		let path = socks[i].exe[..socks[i].elen];
+		let tmp = if socks[i].elen > 0 { tess_net::tn_tmp_path(path) } else { 0 };
+		let b = burst_of(socks[..], i);
+		let f = tess_net::tn_flag(tmp, 0, socks[i].port, socks[i].loopback, b);
+		if f != 0 {
+			var words byte[>..];
+			tess_net::tn_names(f, words);
+			print("net exe=", if socks[i].elen > 0 { path } else { "?" }, " port=", socks[i].port, " loopback=", socks[i].loopback, " flags=", words, " violation=1 action=log blocked=0");
+			flagged += 1;
+		}
+	}
+	print("net flows ", n);
+	print("net flagged ", flagged);
+	print("blocked 0");
+	0
+}
+
+fn do_latency() int {
+	var bad = tess_axes::TEvent {};
+	bad.known = 0;
+	bad.fails = 20;
+	bad.how = tess_axes::HOW_RAW;
+	var sink = 0;
+	let a0 = clock_ns();
+	for i in 10000 {
+		let a = tess_axes::ta_eval(bad);
+		sink += a.violation + a.action;
+	}
+	let a1 = clock_ns();
+	banner();
+	print("axis_eval_ns ", (a1 - a0) / 10000);
+	print("axis_eval_sink ", sink);
+	print("blocked 0");
+	0
+}
+
+fn main() {
+	let av = args();
+	if av.len < 2 {
+		usage();
+		exit(2);
+	}
+	let cmd = av[1];
+	if cmd == "baseline" {
+		exit(do_baseline(opt(av, "--state"), opt(av, "--root"), if flag(av, "--host") { 1 } else { 0 }));
+	}
+	if cmd == "check" {
+		exit(do_check(opt(av, "--state"), opt(av, "--root"), if flag(av, "--host") { 1 } else { 0 }));
+	}
+	if cmd == "audit" {
+		exit(do_audit(opt(av, "--events")));
+	}
+	if cmd == "net" { exit(do_net()); }
+	if cmd == "latency" { exit(do_latency()); }
+	usage();
+	exit(2);
+}

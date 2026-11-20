@@ -1,0 +1,438 @@
+import std;
+import os;
+import ffi;
+import json;
+import crypto.hash;
+import crypto.c25519;
+import crypto.rand;
+import tess_base;
+import tess_sign;
+
+extern "libc.so.6" {
+	fn c_statx(dirfd int, path uint, flags int, mask uint, buf uint) int = "statx";
+	fn c_readlink(path uint, buf uint, n uint) int = "readlink";
+}
+
+namespace tess_snap;
+
+let TS_AT = -100;
+let TS_MASK = 0x7ff;
+let TS_CAP = 512;
+
+struct TSMeta {
+	major int = 0,
+	minor int = 0,
+	ino int = 0,
+	mode int = 0,
+	size int = 0,
+	ok int = 0,
+}
+
+struct TSSock {
+	port int = 0,
+	loopback int = 0,
+	inode int = 0,
+	exe byte[..320] = [0; 320],
+	elen int = 0,
+}
+
+fn ts_u16(b byte[:], at int) int { (b[at] as int) | ((b[at + 1] as int) << 8) }
+
+fn ts_u32(b byte[:], at int) int {
+	(b[at] as int) | ((b[at + 1] as int) << 8) | ((b[at + 2] as int) << 16) | ((b[at + 3] as int) << 24)
+}
+
+fn ts_u64(b byte[:], at int) int {
+	var v = 0;
+	for i in 8 { v = v | ((b[at + i] as int) << (8 * i)); }
+	v
+}
+
+fn ts_z(path const byte[:], out byte[>..]&) {
+	out.clear();
+	out.append(path);
+	out.push(0);
+}
+
+fn ts_stat(path const byte[:]) TSMeta {
+	var m = TSMeta {};
+	var buf byte[256];
+	var z byte[>..] = [];
+	ts_z(path, z);
+	let rc = c_statx(TS_AT, ffi::ptr(z[..]), 0, TS_MASK as uint, ffi::ptr(buf[..]));
+	if rc != 0 { return m; }
+	m.ok = 1;
+	m.mode = ts_u16(buf[..], 28);
+	m.ino = ts_u64(buf[..], 32);
+	m.size = ts_u64(buf[..], 40);
+	m.major = ts_u32(buf[..], 136);
+	m.minor = ts_u32(buf[..], 140);
+	m
+}
+
+fn ts_hash_file(path const byte[:], hash byte[:]) int {
+	if hash.len < 32 { return -1; }
+	var raw byte[>..] = [];
+	raw.reserve(1 << 20);
+	if !read_file(path, raw) { return -1; }
+	let dig = crypto::sha256(raw[..]);
+	if dig.len != 32 { return -1; }
+	for i in 32 { hash[i] = dig[i]; }
+	raw.len
+}
+
+fn ts_add(path const byte[:], fallback int, recs tess_base::TBRec[>..]&) int {
+	if path.len == 0 || path.len >= tess_base::TB_PATH { return 0; }
+	if is_dir(path) { return 0; }
+	let meta = ts_stat(path);
+	if meta.ok == 0 { return 0; }
+	var rec = tess_base::TBRec {};
+	let cls = tess_base::tb_classify(path);
+	rec.cls = if cls != 0 { cls } else { fallback };
+	if rec.cls == 0 { rec.cls = tess_base::TB_BIN; }
+	rec.major = meta.major;
+	rec.minor = meta.minor;
+	rec.ino = meta.ino;
+	rec.mode = meta.mode;
+	let n = ts_hash_file(path, rec.hash[..]);
+	if n < 0 { return 0; }
+	rec.size = n;
+	if !tess_base::tb_put_path(rec, path) { return 0; }
+	if recs.len >= TS_CAP { return 0; }
+	recs.push(rec);
+	1
+}
+
+fn ts_files(dir const byte[:], fallback int, recs tess_base::TBRec[>..]&) int {
+	if !is_dir(dir) { return 0; }
+	var listing byte[>..] = [];
+	listing.reserve(8192);
+	if !list_dir(dir, listing) { return 0; }
+	var n = 0;
+	for name in split(listing[..], '\n') {
+		if name.len == 0 || name == "." || name == ".." { continue; }
+		let path = str(dir, "/", name);
+		if !is_dir(path) { n += ts_add(path[..], fallback, recs); }
+	}
+	n
+}
+
+fn ts_walk_dir(dir const byte[:], fallback int, recs tess_base::TBRec[>..]&) int {
+	if !is_dir(dir) { return 0; }
+	var listing byte[>..] = [];
+	listing.reserve(8192);
+	if !list_dir(dir, listing) { return 0; }
+	var n = 0;
+	for name in split(listing[..], '\n') {
+		if name.len == 0 || name == "." || name == ".." { continue; }
+		let path = str(dir, "/", name);
+		if is_dir(path) { n += ts_files(path[..], fallback, recs); }
+		else { n += ts_add(path[..], fallback, recs); }
+	}
+	n
+}
+
+fn ts_try(path const byte[:], recs tess_base::TBRec[>..]&) int {
+	if file_exists(path) { ts_add(path, 0, recs) } else { 0 }
+}
+
+fn ts_host(recs tess_base::TBRec[>..]&) int {
+	var n = 0;
+	n += ts_try("/proc/version", recs);
+	n += ts_try("/bin/bash", recs);
+	n += ts_try("/bin/ls", recs);
+	n += ts_try("/usr/bin/python3", recs);
+	n += ts_try("/usr/bin/sudo", recs);
+	n += ts_try("/lib64/ld-linux-x86-64.so.2", recs);
+	n += ts_try("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", recs);
+	n += ts_try("/etc/os-release", recs);
+	n += ts_try("/etc/passwd", recs);
+	if is_dir("/boot") { n += ts_walk_dir("/boot", tess_base::TB_BOOT, recs); }
+	n
+}
+
+fn ts_root(root const byte[:], recs tess_base::TBRec[>..]&) int {
+	var n = 0;
+	let k = str(root, "/kernel");
+	let b = str(root, "/boot");
+	let x = str(root, "/bin");
+	let c = str(root, "/config");
+	n += ts_walk_dir(k[..], tess_base::TB_KERNEL, recs);
+	n += ts_walk_dir(b[..], tess_base::TB_BOOT, recs);
+	n += ts_walk_dir(x[..], tess_base::TB_BIN, recs);
+	n += ts_walk_dir(c[..], tess_base::TB_CONFIG, recs);
+	n
+}
+
+fn ts_refetch(recs tess_base::TBRec[:], out tess_base::TBRec[>..]&) int {
+	out.clear();
+	out.reserve(recs.len + 8);
+	var n = 0;
+	for i in recs.len {
+		let p = recs[i].path[..recs[i].plen];
+		if file_exists(p) {
+			n += ts_add(p, recs[i].cls, out);
+		}
+	}
+	n
+}
+
+fn ts_seed_load(path const byte[:], seed byte[>..]&) bool {
+	seed.clear();
+	if !file_exists(path) { return false; }
+	if !read_file(path, seed) { return false; }
+	seed.len >= 32
+}
+
+fn ts_seed_save(path const byte[:], seed const byte[:]) bool {
+	if seed.len < 32 { return false; }
+	if !write_file(path, seed[..32]) { return false; }
+	let cmd = str("chmod 600 ", path);
+	run_command(cmd[..]);
+	true
+}
+
+fn ts_ensure_seed(path const byte[:], seed byte[>..]&) bool {
+	if ts_seed_load(path, seed) { return true; }
+	let fresh = tess_sign::ts_new_seed();
+	if fresh.len < 32 { return false; }
+	seed.clear();
+	seed.append(fresh[..32]);
+	ts_seed_save(path, seed[..])
+}
+
+fn ts_rpc(atex const byte[:], in_path const byte[:], out_path const byte[:], req const byte[:], resp byte[>..]&) bool {
+	if !write_file(in_path, req) { return false; }
+	let cmd = str("atex serve --atex-dir ", atex, " < ", in_path, " > ", out_path);
+	let rc = run_command(cmd[..]);
+	resp.clear();
+	if !read_file(out_path, resp) { return false; }
+	rc == 0 && resp.len > 0
+}
+
+fn ts_init_line() const byte[:] {
+	"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tess\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+}
+
+fn ts_remember_req(text const byte[:], out byte[>..]&) {
+	out.clear();
+	out.append(ts_init_line());
+	out.append("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"atex_remember\",\"arguments\":{\"key\":\"manual::tesseract::baseline\",\"text\":");
+	json::format_string(out, text);
+	out.append("}}}\n");
+	out.append("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"atex_recall\",\"arguments\":{\"key\":\"manual::tesseract::baseline\",\"max_chars\":0}}}\n");
+}
+
+fn ts_recall_req(out byte[>..]&) {
+	out.clear();
+	out.append(ts_init_line());
+	out.append("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"atex_recall\",\"arguments\":{\"key\":\"manual::tesseract::baseline\",\"max_chars\":0}}}\n");
+}
+
+fn ts_text_of(resp const byte[:], id int, out byte[>..]&) bool {
+	out.clear();
+	for line in split(resp, '\n') {
+		if line.len == 0 || line[0] != '{' { continue; }
+		var d json::Doc;
+		let root, err = json::parse(line, d);
+		if root < 0 || err.len > 0 { continue; }
+		let idn = json::member(d, root, "id");
+		let got, ok = json::as_i64(d, idn);
+		if !ok || got != id { continue; }
+		let result = json::member(d, root, "result");
+		if result < 0 { return false; }
+		let content = json::member(d, result, "content");
+		let first = json::element(d, content, 0);
+		let textn = json::member(d, first, "text");
+		let text, ok2 = json::as_string(d, textn);
+		if !ok2 { return false; }
+		out.append(text);
+		return true;
+	}
+	false
+}
+
+fn ts_atex_put(atex const byte[:], state const byte[:], env const byte[:], echoed byte[>..]&) bool {
+	var req byte[>..] = [];
+	req.reserve(env.len + 1024);
+	ts_remember_req(env, req);
+	var resp byte[>..] = [];
+	resp.reserve(env.len + 2048);
+	let in_path = str(state, "/rpc-in");
+	let out_path = str(state, "/rpc-out");
+	if !ts_rpc(atex, in_path[..], out_path[..], req[..], resp) { return false; }
+	ts_text_of(resp[..], 3, echoed)
+}
+
+fn ts_atex_get(atex const byte[:], state const byte[:], env byte[>..]&) bool {
+	var req byte[>..] = [];
+	ts_recall_req(req);
+	var resp byte[>..] = [];
+	resp.reserve(1 << 20);
+	let in_path = str(state, "/rpc-in");
+	let out_path = str(state, "/rpc-out");
+	if !ts_rpc(atex, in_path[..], out_path[..], req[..], resp) { return false; }
+	ts_text_of(resp[..], 3, env)
+}
+
+fn ts_write_inodes(path const byte[:], recs tess_base::TBRec[:]) bool {
+	var out byte[>..] = [];
+	out.reserve(recs.len * 48 + 8);
+	for i in recs.len {
+		format(out, recs[i].ino);
+		out.push(' ');
+		format(out, recs[i].cls);
+		out.push('\n');
+	}
+	write_file(path, out[..])
+}
+
+fn ts_hexdig(c byte) int {
+	if c >= '0' && c <= '9' { return (c - '0') as int; }
+	if c >= 'a' && c <= 'f' { return (c - 'a') as int + 10; }
+	if c >= 'A' && c <= 'F' { return (c - 'A') as int + 10; }
+	-1
+}
+
+fn ts_hex(s const byte[:]) int {
+	var v = 0;
+	if s.len == 0 { return -1; }
+	for i in s.len {
+		let d = ts_hexdig(s[i]);
+		if d < 0 { return -1; }
+		v = v * 16 + d;
+	}
+	v
+}
+
+fn ts_tok(line const byte[:], from int&) const byte[:] {
+	while from < line.len && (line[from] == ' ' || line[from] == '\t') { from += 1; }
+	let s = from;
+	while from < line.len && line[from] != ' ' && line[from] != '\t' { from += 1; }
+	line[s..from]
+}
+
+fn ts_colon(tok const byte[:]) const byte[:], const byte[:] {
+	let p = find(tok, ":");
+	if p < 0 { return tok, ""; }
+	return tok[..p], tok[p + 1..];
+}
+
+fn ts_ipv4(hex8 const byte[:]) int, int {
+	let v = ts_hex(hex8);
+	if v < 0 || hex8.len != 8 { return 0, 0; }
+	let a = v & 255;
+	let b = (v >> 8) & 255;
+	let c = (v >> 16) & 255;
+	let d = (v >> 24) & 255;
+	let is_loop = if a == 127 { 1 } else { 0 };
+	let zero = if a == 0 && b == 0 && c == 0 && d == 0 { 1 } else { 0 };
+	return is_loop, zero;
+}
+
+fn ts_parse_tcp(text const byte[:], socks TSSock[>..]&) int {
+	var n = 0;
+	for line in split(text, '\n') {
+		if line.len == 0 || starts_with(line, "sl") || starts_with(line, "  sl") { continue; }
+		var at = 0;
+		let sl = ts_tok(line, at);
+		if sl.len == 0 { continue; }
+		let local = ts_tok(line, at);
+		let remote = ts_tok(line, at);
+		let st = ts_tok(line, at);
+		for k in 5 { ts_tok(line, at); }
+		let ino_s = ts_tok(line, at);
+		let state = ts_hex(st);
+		if state != 1 && state != 2 { continue; }
+		let rip, rport = ts_colon(remote);
+		let port = ts_hex(rport);
+		let is_loop, zero = ts_ipv4(rip);
+		if zero == 1 || port <= 0 { continue; }
+		let ino, ok = parse_int(ino_s);
+		if !ok { continue; }
+		if socks.len >= 256 { break; }
+		var s = TSSock {};
+		s.port = port;
+		s.loopback = is_loop;
+		s.inode = ino;
+		socks.push(s);
+		n += 1;
+	}
+	n
+}
+
+fn ts_link(path const byte[:], out byte[>..]&) bool {
+	out.clear();
+	var z byte[>..] = [];
+	ts_z(path, z);
+	var buf byte[400];
+	let n = c_readlink(ffi::ptr(z[..]), ffi::ptr(buf[..]), 399);
+	if n <= 0 || n >= 400 { return false; }
+	for i in n { out.push(buf[i]); }
+	true
+}
+
+fn ts_digits(s const byte[:]) bool {
+	if s.len == 0 { return false; }
+	for c in s {
+		if c < '0' || c > '9' { return false; }
+	}
+	true
+}
+
+fn ts_sock_ino(link const byte[:]) int {
+	if !starts_with(link, "socket:[") || !ends_with(link, "]") { return -1; }
+	let n, ok = parse_int(link[8..link.len - 1]);
+	if !ok { return -1; }
+	n
+}
+
+fn ts_bind_exes(socks TSSock[:]) {
+	var pids byte[>..] = [];
+	pids.reserve(1 << 16);
+	if !list_dir("/proc", pids) { return; }
+	for pid in split(pids[..], '\n') {
+		if !ts_digits(pid) { continue; }
+		let fd_dir = str("/proc/", pid, "/fd");
+		if !is_dir(fd_dir) { continue; }
+		var fds byte[>..] = [];
+		if !list_dir(fd_dir[..], fds) { continue; }
+		var exe byte[>..] = [];
+		var have = 0;
+		for fd in split(fds[..], '\n') {
+			if fd.len == 0 { continue; }
+			let fp = str(fd_dir, "/", fd);
+			var link byte[>..] = [];
+			if !ts_link(fp[..], link) { continue; }
+			let ino = ts_sock_ino(link[..]);
+			if ino < 0 { continue; }
+			for i in socks.len {
+				if socks[i].inode == ino && socks[i].elen == 0 {
+					if have == 0 {
+						let ep = str("/proc/", pid, "/exe");
+						if ts_link(ep[..], exe) { have = 1; }
+					}
+					if have == 1 && exe.len > 0 && exe.len < 320 {
+						for k in exe.len { socks[i].exe[k] = exe[k]; }
+						socks[i].elen = exe.len;
+					}
+				}
+			}
+		}
+	}
+}
+
+fn ts_proc_socks(socks TSSock[>..]&) int {
+	socks.clear();
+	socks.reserve(64);
+	var tcp byte[>..] = [];
+	tcp.reserve(1 << 16);
+	var n = 0;
+	if read_file("/proc/net/tcp", tcp) { n += ts_parse_tcp(tcp[..], socks); }
+	tcp.clear();
+	if read_file("/proc/net/tcp6", tcp) {
+		// IPv6 lines are not decoded here. A v4 connection is in tcp.
+	}
+	ts_bind_exes(socks[..]);
+	n
+}

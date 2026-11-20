@@ -1,0 +1,15 @@
+# Build and runtime output
+state/
+*.bpf.o
+tess
+tess-load
+
+# Signing material — never commit a live seed or key
+seed
+**/seed
+*.seed
+*.pem
+*.key
+*.sk
+id_ed25519
+id_ed25519.pub

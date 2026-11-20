@@ -1,0 +1,10 @@
+use std
+into tess_net.amni
+
+# Checked Helium for this spec lives in tess_net.amni.
+
+This file is a module with no main (namespace tess_net). It scores one connection. Every module-level name starts with `tn_` or `TN_`. Nothing is printed and no socket is closed.
+
+Flag bits: `TN_RAW` 1, `TN_TMP` 2, `TN_PORT` 4, `TN_BURST` 8. `TN_BURST_AT` is 8. `tn_allow_port` is true for 22, 53, 80, 123, 443, and 853.
+
+`tn_flag(tmp_exe, raw, port, loopback, burst) int` sets raw when raw is set, tmp-exe when the executable is temporary and the port is not 0, unusual-port when the peer is not loopback and the port is between 1 and 32767 and is not an allow-listed port, and burst when burst is at least 8. Ports at or above 32768 are treated as ephemeral peers, not as dialed services. `tn_names` writes the flag words, comma-separated, or "none". `tn_tmp_path` is 1 when the path starts with `/tmp/`, `/dev/shm/`, `/var/tmp/`, or `memfd:`.

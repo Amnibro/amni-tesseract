@@ -1,0 +1,308 @@
+import std;
+namespace tess_base;
+
+// Phase 1 snapshot records. A record is fixed-size so a list of them can be
+// indexed. The canonical text is what gets signed; the diff is pure.
+
+let TB_KERNEL = 1;
+let TB_BOOT = 2;
+let TB_BIN = 3;
+let TB_CONFIG = 4;
+let TB_PATH = 320;
+let TB_MOD = 1;
+let TB_ADD = 2;
+let TB_DEL = 3;
+
+struct TBRec {
+	cls int = 0,
+	major int = 0,
+	minor int = 0,
+	ino int = 0,
+	mode int = 0,
+	size int = 0,
+	hash byte[32] = [0; 32],
+	path byte[..320] = [0; 320],
+	plen int = 0,
+}
+
+struct TBDrift {
+	kind int = 0,
+	path byte[..320] = [0; 320],
+	plen int = 0,
+}
+
+fn tb_cls_name(c int) const byte[:] {
+	if c == TB_KERNEL { return "kernel"; }
+	if c == TB_BOOT { return "boot"; }
+	if c == TB_BIN { return "bin"; }
+	if c == TB_CONFIG { return "config"; }
+	"unknown"
+}
+
+fn tb_cls_of(s const byte[:]) int {
+	if s == "kernel" { return TB_KERNEL; }
+	if s == "boot" { return TB_BOOT; }
+	if s == "bin" { return TB_BIN; }
+	if s == "config" { return TB_CONFIG; }
+	0
+}
+
+fn tb_comp(path const byte[:], name const byte[:]) bool {
+	if name.len == 0 || path.len < name.len { return false; }
+	var i = 0;
+	while i + name.len <= path.len {
+		var at = i;
+		if i == 0 || path[i - 1] == '/' {
+			var ok = true;
+			for k in name.len {
+				if path[at + k] != name[k] { ok = false; }
+			}
+			if ok {
+				let end = at + name.len;
+				if end == path.len || path[end] == '/' { return true; }
+			}
+		}
+		i += 1;
+	}
+	false
+}
+
+fn tb_base(path const byte[:]) const byte[:] {
+	var s = 0;
+	for i in path.len {
+		if path[i] == '/' { s = i + 1; }
+	}
+	path[s..]
+}
+
+fn tb_classify(path const byte[:]) int {
+	let b = tb_base(path);
+	if path == "/proc/version" || ends_with(path, "/proc/version") { return TB_KERNEL; }
+	if b == "vmlinuz" || b == "vmlinux" || starts_with(b, "vmlinuz") || starts_with(b, "initramfs") { return TB_KERNEL; }
+	if tb_comp(path, "kernel") { return TB_KERNEL; }
+	if tb_comp(path, "boot") { return TB_BOOT; }
+	if tb_comp(path, "bin") || tb_comp(path, "sbin") { return TB_BIN; }
+	if tb_comp(path, "etc") || tb_comp(path, "config") { return TB_CONFIG; }
+	0
+}
+
+fn tb_put_path(r TBRec&, s const byte[:]) bool {
+	if s.len >= TB_PATH { return false; }
+	for i in s.len { r.path[i] = s[i]; }
+	r.plen = s.len;
+	true
+}
+
+fn tb_path(r TBRec&) const byte[:] { r.path[..r.plen] }
+
+fn tb_put_drift(d TBDrift&, s const byte[:]) {
+	let n = if s.len >= TB_PATH { TB_PATH - 1 } else { s.len };
+	for i in n { d.path[i] = s[i]; }
+	d.plen = n;
+}
+
+fn tb_less(a TBRec, b TBRec) bool {
+	let n = if a.plen < b.plen { a.plen } else { b.plen };
+	for i in n {
+		if a.path[i] < b.path[i] { return true; }
+		if a.path[i] > b.path[i] { return false; }
+	}
+	a.plen < b.plen
+}
+
+fn tb_sort(recs TBRec[:]) {
+	for i in 1..recs.len {
+		var j = i;
+		while j > 0 && tb_less(recs[j], recs[j - 1]) {
+			let tmp = recs[j];
+			recs[j] = recs[j - 1];
+			recs[j - 1] = tmp;
+			j -= 1;
+		}
+	}
+}
+
+fn tb_hash_eq(a byte[:], b byte[:]) bool {
+	if a.len != b.len { return false; }
+	for i in a.len {
+		if a[i] != b[i] { return false; }
+	}
+	true
+}
+
+fn tb_same(a TBRec, b TBRec) bool {
+	a.size == b.size && a.ino == b.ino && a.mode == b.mode && a.major == b.major && a.minor == b.minor && tb_hash_eq(a.hash[..], b.hash[..])
+}
+
+fn tb_u(out byte[>..]&, v int) {
+	if v <= 0 {
+		out.push('0');
+		return;
+	}
+	var tmp byte[24] = [0; 24];
+	var n = 0;
+	var x = v;
+	while x > 0 && n < 24 {
+		tmp[n] = ('0' + (x % 10)) as byte;
+		n += 1;
+		x = x / 10;
+	}
+	while n > 0 {
+		n -= 1;
+		out.push(tmp[n]);
+	}
+}
+
+fn tb_canon(recs TBRec[:], roots const byte[:][:], host int, out byte[>..]&) {
+	tb_sort(recs);
+	out.clear();
+	out.append("TESS1\n");
+	out.append("H ");
+	tb_u(out, host);
+	out.push('\n');
+	for r in roots {
+		out.append("R ");
+		out.append(r);
+		out.push('\n');
+	}
+	for i in recs.len {
+		out.append("F ");
+		out.append(tb_cls_name(recs[i].cls));
+		out.push(' ');
+		tb_u(out, recs[i].major);
+		out.push(' ');
+		tb_u(out, recs[i].minor);
+		out.push(' ');
+		tb_u(out, recs[i].ino);
+		out.push(' ');
+		tb_u(out, recs[i].mode);
+		out.push(' ');
+		tb_u(out, recs[i].size);
+		out.push(' ');
+		hex_encode(out, recs[i].hash[..]);
+		out.push(' ');
+		out.append(recs[i].path[..recs[i].plen]);
+		out.push('\n');
+	}
+}
+
+fn tb_field(line const byte[:], n int) const byte[:] {
+	var i = 0;
+	var f = 0;
+	var start = 0;
+	while i <= line.len {
+		let brk = i == line.len || line[i] == ' ';
+		if brk {
+			if f == n { return line[start..i]; }
+			f += 1;
+			start = i + 1;
+		}
+		i += 1;
+	}
+	""
+}
+
+fn tb_rest(line const byte[:], n int) const byte[:] {
+	var i = 0;
+	var f = 0;
+	var start = 0;
+	while i <= line.len {
+		if f == n { return line[start..]; }
+		if i == line.len || line[i] == ' ' {
+			f += 1;
+			start = i + 1;
+		}
+		i += 1;
+	}
+	""
+}
+
+fn tb_parse(text const byte[:], recs TBRec[>..]&, roots byte[>..]&, host int&) bool {
+	recs.clear();
+	recs.reserve(256);
+	roots.clear();
+	host = 0;
+	var saw = false;
+	for line in split(text, '\n') {
+		if line.len == 0 { continue; }
+		if line == "TESS1" {
+			saw = true;
+			continue;
+		}
+		if starts_with(line, "H ") {
+			let v, ok = parse_int(line[2..]);
+			if ok { host = v; }
+			continue;
+		}
+		if starts_with(line, "R ") {
+			if roots.len > 0 { roots.push('\n'); }
+			roots.append(line[2..]);
+			continue;
+		}
+		if !starts_with(line, "F ") { continue; }
+		let body = line[2..];
+		let cls = tb_cls_of(tb_field(body, 0));
+		let major, ok1 = parse_int(tb_field(body, 1));
+		let minor, ok2 = parse_int(tb_field(body, 2));
+		let ino, ok3 = parse_int(tb_field(body, 3));
+		let mode, ok4 = parse_int(tb_field(body, 4));
+		let size, ok5 = parse_int(tb_field(body, 5));
+		let hx = tb_field(body, 6);
+		let path = tb_rest(body, 7);
+		if cls == 0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || hx.len != 64 || path.len == 0 { return false; }
+		var rec = TBRec {};
+		rec.cls = cls;
+		rec.major = major;
+		rec.minor = minor;
+		rec.ino = ino;
+		rec.mode = mode;
+		rec.size = size;
+		var raw byte[>..] = [];
+		if !hex_decode(hx, raw) || raw.len != 32 { return false; }
+		for i in 32 { rec.hash[i] = raw[i]; }
+		if !tb_put_path(rec, path) { return false; }
+		recs.push(rec);
+	}
+	saw
+}
+
+fn tb_diff(old TBRec[:], neu TBRec[:], out TBDrift[>..]&) int {
+	tb_sort(old);
+	tb_sort(neu);
+	out.clear();
+	out.reserve(old.len + neu.len + 4);
+	var i = 0;
+	var j = 0;
+	while i < old.len || j < neu.len {
+		if i < old.len && (j >= neu.len || tb_less(old[i], neu[j])) {
+			var d = TBDrift {};
+			d.kind = TB_DEL;
+			tb_put_drift(d, old[i].path[..old[i].plen]);
+			out.push(d);
+			i += 1;
+		} else if j < neu.len && (i >= old.len || tb_less(neu[j], old[i])) {
+			var d = TBDrift {};
+			d.kind = TB_ADD;
+			tb_put_drift(d, neu[j].path[..neu[j].plen]);
+			out.push(d);
+			j += 1;
+		} else {
+			if !tb_same(old[i], neu[j]) {
+				var d = TBDrift {};
+				d.kind = TB_MOD;
+				tb_put_drift(d, old[i].path[..old[i].plen]);
+				out.push(d);
+			}
+			i += 1;
+			j += 1;
+		}
+	}
+	out.len
+}
+
+fn tb_kind_name(k int) const byte[:] {
+	if k == TB_MOD { return "modified"; }
+	if k == TB_ADD { return "added"; }
+	if k == TB_DEL { return "removed"; }
+	"other"
+}
