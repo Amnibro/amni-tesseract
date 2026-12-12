@@ -1,8 +1,7 @@
 use std
 into tess_base.amni
 
-# Checked Helium for this spec lives in tess_base.amni. gold build was not
-# run: it needs a signed-in Claude Code CLI, which this tree does not assume.
+# Checked Helium for this spec lives in tess_base.amni.
 
 This file is a module with no main (namespace tess_base). It is the pure snapshot model for amni-tesseract phase 1. Every module-level name starts with `tb_` or `TB_`. Nothing is printed or read. A class is an int: `TB_KERNEL` is 1, `TB_BOOT` is 2, `TB_BIN` is 3, `TB_CONFIG` is 4. A drift kind is an int: `TB_MOD` is 1, `TB_ADD` is 2, `TB_DEL` is 3. `TB_PATH` is 320, the most bytes of a path that fit in a record.
 
