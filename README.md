@@ -1,6 +1,6 @@
 # amni-tesseract
 
-amni-tesseract is a shadow-mode integrity and audit tool for Linux. It signs a SHA-256 baseline of kernel, boot, binary and config files, rechecks that baseline for modified, added and removed files, scores events on four axes and flags odd per-process connections. Every command logs its findings and returns `blocked=0`.
+Track changes to Linux boot files, binaries and configuration. Amni-Tesseract signs a SHA-256 baseline and logs changes and unusual connections. It runs in audit mode (`blocked=0`).
 
 ## Architecture
 
